@@ -759,6 +759,46 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn test_reclaim_reports_eof_when_fd_never_arrives() {
+        // If the sender's fd transfer fails it closes the connection instead of
+        // writing a refusal line (which the receiver would read as fd payload).
+        // The receiver must surface that as an EOF error without hanging.
+        let path = instance_dir().join("fog-test-reclaim-eof.sock");
+        let _ = fs::remove_file(&path);
+        let listener = super::transport::Listener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            // Consume the reclaim request first; closing before the client has
+            // written it makes that write fail with EPIPE.
+            let mut byte = [0u8; 1];
+            let mut request = Vec::new();
+            while request.last() != Some(&b'\n') {
+                if io::Read::read(&mut stream, &mut byte).unwrap() == 0 {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            // pid 999999999 does not exist; the orphan guard's kill is a no-op.
+            let line =
+                r#"{"type":"handoff","name":"web","pid":999999999,"rows":0,"cols":0,"history":""}"#;
+            io::Write::write_all(&mut stream, format!("{line}\n").as_bytes()).unwrap();
+            io::Write::flush(&mut stream).unwrap();
+            // Drop without sending an fd: the receiver sees EOF.
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = reclaim(&path, &["web".to_string()], true);
+        server.join().unwrap();
+        let error = outcome.error.expect("reclaim should report the failure");
+        assert!(error.contains("failed to receive fd for 'web'"), "{error}");
+        assert!(outcome.incomplete);
+        assert!(outcome.handoffs.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
     #[cfg(unix)]
     #[test]
     fn test_reclaim_single_winner() {

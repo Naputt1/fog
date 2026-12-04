@@ -1744,6 +1744,16 @@ impl Terminal {
 
     #[cfg(unix)]
     fn update_process_running(&mut self) {
+        // An adopted terminal has no master/child handle of its own: the
+        // process was transferred from the previous instance and its liveness
+        // is the handed-over PID. Without this, every successful takeover
+        // reports the still-serving process as `stopped`.
+        if let Some(pid) = self.owned_pid
+            && process::is_pid_alive(pid)
+        {
+            self.process_running = true;
+            return;
+        }
         if let (Some(master), Some(child)) = (self.master.as_ref(), self.child.as_ref())
             && let Some(fg_pgid) = master.process_group_leader()
             && let Some(shell_pid) = child.process_id()
@@ -2685,6 +2695,27 @@ mod tests {
             seen,
             "a borrowed service with no successor must run its shutdown_cmd on drop"
         );
+    }
+
+    /// A service adopted from a previous instance has no master/child handle of
+    /// its own; its liveness must come from the handed-over PID. Otherwise a
+    /// successful detach reports the still-serving process as `stopped`.
+    #[cfg(unix)]
+    #[test]
+    fn test_adopted_terminal_stays_running_from_owned_pid() {
+        let mut t = Terminal::spawn_reused("web".into(), ".".into(), "true".into(), 100);
+        t.reused = false;
+        t.owned_pid = Some(std::process::id());
+        t.refresh_status();
+        assert!(t.process_running);
+        assert!(!t.stopped);
+        assert!(t.is_ready());
+
+        // A dead handed-over pid must not be reported as running.
+        t.owned_pid = Some(999_999_999);
+        t.refresh_status();
+        assert!(!t.process_running);
+        assert!(!t.is_ready());
     }
 
     #[cfg(unix)]

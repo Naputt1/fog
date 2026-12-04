@@ -142,37 +142,77 @@ pub(crate) fn send_handoffs(mut stream: Stream, state: Arc<super::types::IpcStat
                 continue;
             }
         };
-        if writeln!(stream, "{line}")
-            .and_then(|_| stream.flush())
-            .is_err()
-            || crate::fds::send_fd(&stream, item.fd).is_err()
-        {
+        let mut send_error: Option<io::Error> = None;
+        let sent_ok = match writeln!(stream, "{line}").and_then(|_| stream.flush()) {
+            Ok(()) => match crate::fds::send_fd(&stream, item.fd) {
+                Ok(()) => true,
+                Err(e) => {
+                    send_error = Some(e);
+                    false
+                }
+            },
+            Err(e) => {
+                send_error = Some(e);
+                false
+            }
+        };
+        if !sent_ok {
             ok = false;
-            tracing::warn!(service = %msg.name, pid = msg.pid, "handoff fd transfer failed");
+            tracing::warn!(
+                service = %msg.name,
+                pid = msg.pid,
+                error = ?send_error,
+                "handoff fd transfer failed"
+            );
+            // The receiver reaps the service whose fd failed; it learns the pid
+            // from the handoff line it just read. The services still queued in
+            // `results` never got that far and are dealt with below.
             // SAFETY: the fd was dupped for transfer; close it if unsent.
             crate::fds::close(item.fd);
             break;
         }
         sent += 1;
+        // SAFETY: the fd was dupped for transfer; the receiver owns its copy.
+        crate::fds::close(item.fd);
         tracing::debug!(service = %msg.name, pid = msg.pid, "handoff fd sent");
     }
-    // Close any fds that were never sent (transfer aborted mid-way).
+    // On success, tell the receiver the handoff is complete. On failure, close
+    // the connection without writing anything: the receiver is expecting the
+    // fd byte, so a refusal line there would be consumed as (control-less) fd
+    // payload and surface as "no control message received". Closing instead
+    // makes it see EOF and report the real failure.
+    if ok {
+        let _ = writeln!(
+            stream,
+            "{}",
+            serde_json::to_string(&KillResponse {
+                ok,
+                reason: String::new()
+            })
+            .unwrap_or_default()
+        );
+        let _ = stream.flush();
+    }
+    // Drop the connection before the reap so the receiver's pending fd read
+    // fails fast instead of waiting out the TERM/KILL delay below.
+    drop(stream);
+    if !ok {
+        // A failed transfer ends the takeover: the successor exits and this
+        // instance's teardown deliberately skips the services it already
+        // extracted, so reap the ones that were never sent instead of leaving
+        // unmanaged processes behind.
+        for item in &results {
+            crate::process::try_kill_process_group(item.pid, crate::process::Signal::Term);
+        }
+        thread::sleep(Duration::from_millis(300));
+        for item in &results {
+            crate::process::try_kill_process_group(item.pid, crate::process::Signal::Kill);
+        }
+    }
     for item in results {
         // SAFETY: the fds were dupped for transfer and are owned by us.
         crate::fds::close(item.fd);
     }
-
-    let reason = if ok {
-        String::new()
-    } else {
-        "handoff transfer failed; connection closed".to_string()
-    };
-    let _ = writeln!(
-        stream,
-        "{}",
-        serde_json::to_string(&KillResponse { ok, reason }).unwrap_or_default()
-    );
-    let _ = stream.flush();
     state
         .handoff_done
         .store(true, std::sync::atomic::Ordering::SeqCst);

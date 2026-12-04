@@ -62,11 +62,46 @@ pub fn send_fd(stream: &Stream, fd: Fd) -> io::Result<()> {
         *(libc::CMSG_DATA(cmsg_ptr).cast::<RawFd>()) = fd;
     }
 
-    let ret = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
-    if ret >= 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    const RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + RETRY_TIMEOUT;
+    loop {
+        // SAFETY: `msg` is fully initialized above and the fd is valid for the
+        // duration of the call.
+        let ret = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+        if ret > 0 {
+            return Ok(());
+        }
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                // A signal (SIGCHLD, SIGWINCH, ...) can land in the middle of
+                // the send; resuming keeps a transient interruption from
+                // aborting the whole takeover.
+                Some(libc::EINTR) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    continue;
+                }
+                // Darwin reports EMSGSIZE when the socket's send buffer cannot
+                // take the control message, even though the 1-byte payload
+                // would fit. The metadata line written just before this carries
+                // the service's scrollback (up to a few MiB), so the receiver
+                // may still be draining it. Retry until the buffer catches up.
+                Some(libc::EMSGSIZE | libc::ENOBUFS) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                _ => return Err(err),
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "sendmsg accepted no data for the fd message",
+        ));
     }
 }
 
@@ -91,9 +126,22 @@ pub fn recv_fd(stream: &Stream) -> io::Result<Fd> {
     msg.msg_control = cmsg.0.as_mut_ptr().cast();
     msg.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) as _ };
 
-    let ret = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+    let ret = loop {
+        // SAFETY: `msg` and its buffers are fully initialized above.
+        let ret = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
+        if ret < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break ret;
+    };
     if ret < 0 {
         return Err(io::Error::last_os_error());
+    }
+    if ret == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before the fd was received",
+        ));
     }
     if msg.msg_controllen == 0 {
         return Err(io::Error::other("no control message received"));

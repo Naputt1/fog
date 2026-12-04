@@ -123,6 +123,26 @@ pub(crate) fn reclaim_takeover(
     let path = ipc::socket_path(from_pid);
     let outcome = ipc::reclaim(&path, names, true);
     if let Some(err) = &outcome.error {
+        // The takeover is aborting: the successor exits and the old instance
+        // exits without teardown. Closing a received PTY master only sends
+        // SIGHUP, which a service may ignore, so reap what was adopted so far
+        // explicitly and release its fds.
+        let reaped: Vec<String> = outcome.handoffs.iter().map(|h| h.name.clone()).collect();
+        for handoff in &outcome.handoffs {
+            crate::process::try_kill_process_group(handoff.pid, crate::process::Signal::Term);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        for handoff in &outcome.handoffs {
+            crate::process::try_kill_process_group(handoff.pid, crate::process::Signal::Kill);
+        }
+        for handoff in outcome.handoffs {
+            // SAFETY: the fd was received for this process and is ours.
+            crate::fds::close(handoff.fd);
+        }
+        tracing::warn!(
+            services = ?reaped,
+            "reaped received handoffs after a failed takeover"
+        );
         eprintln!(
             "{} could not take over instance {from_pid}: {err}",
             error_label()
