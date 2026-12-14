@@ -40,6 +40,15 @@ fn collect_history(ipc_state: &ipc::IpcState, name: &str, cols: u16) -> Vec<u8> 
 }
 
 impl App {
+    /// Runs the main event loop until exit is requested.
+    ///
+    /// Draws the UI on every tick and processes keyboard and mouse events.
+    ///
+    /// # Arguments
+    /// * `terminal` - The ratatui terminal to render to.
+    ///
+    /// # Errors
+    /// Returns an error if terminal rendering or event polling fails.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let health_rx = crate::terminal::health_signal().subscribe();
         let (event_tx, event_rx) = std::sync::mpsc::channel::<AppEvent>();
@@ -281,15 +290,6 @@ impl App {
         }
     }
 
-    /// Runs the main event loop until exit is requested.
-    ///
-    /// Draws the UI on every tick and processes keyboard and mouse events.
-    ///
-    /// # Arguments
-    /// * `terminal` - The ratatui terminal to render to.
-    ///
-    /// # Errors
-    /// Returns an error if terminal rendering or event polling fails.
     /// Re-applies wildcard DNS when the dnsmasq section changed (worktree
     /// switch or config hot-reload). Advances the tracked config only on a
     /// fully successful apply, so a failed attempt (e.g. sudo unavailable)

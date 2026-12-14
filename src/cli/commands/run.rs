@@ -703,9 +703,11 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
         } else {
             startup_warnings.clone()
         };
-        // Dedup (order-preserving) so repeated warnings stay unique strings.
+        // Dedup (order-preserving) so repeated warnings stay unique strings,
+        // and cap at 50 like push_alert's runtime publication.
         let mut seen = std::collections::HashSet::new();
         published.retain(|m| seen.insert(m.clone()));
+        published.truncate(50);
         *ipc_state.warnings.lock().expect("mutex poisoned") = published;
     }
 

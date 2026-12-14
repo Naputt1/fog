@@ -81,8 +81,9 @@ pub fn ensure(cfg: &DnsmasqConfig, non_interactive: bool) -> EnsureOutcome {
         });
     if !locked {
         messages.push(
-            "⚠ another fog process is applying dnsmasq setup; proceeded without the lock, \
-             so concurrent DNS writes may have raced."
+            "⚠ could not acquire the dnsmasq setup lock (another fog process may be \
+             applying, or the lock file is unavailable); proceeded without it, so \
+             concurrent DNS writes may have raced."
                 .to_string(),
         );
     }
@@ -544,14 +545,13 @@ fn ensure_sudo(non_interactive: bool) -> FogResult<()> {
 }
 
 /// Whether a privileged step can run right now without a password prompt
-/// (a ticket already primed in this process, or `sudo -n true` succeeds).
+/// (`sudo -n true` succeeds, i.e. a sudo ticket is currently valid).
 /// Worktree switch and config hot-reload use this to avoid rendering a sudo
 /// prompt inside the TUI's alternate screen: when false they run
-/// non-interactively and surface a warning instead.
+/// non-interactively and surface a warning instead. Always probes for real —
+/// a ticket primed at startup may have expired since (`SUDO_PRIMED` is never
+/// cleared), and trusting it would run interactive sudo inside the TUI.
 pub fn sudo_available_noninteractive() -> bool {
-    if SUDO_PRIMED.load(Ordering::Relaxed) {
-        return true;
-    }
     Command::new("sudo")
         .args(["-n", "true"])
         .status()
