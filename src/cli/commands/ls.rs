@@ -23,6 +23,7 @@ pub(crate) struct InstanceRow {
     started_by: String,
     proxy: String,
     services: Vec<ServiceEntry>,
+    warnings: Vec<String>,
 }
 
 pub(crate) fn cmd_ls() -> io::Result<()> {
@@ -74,6 +75,7 @@ pub(crate) fn cmd_ls() -> io::Result<()> {
                     started_by,
                     proxy,
                     services,
+                    warnings: status.warnings,
                 });
             }
             Err(_) => {
@@ -127,6 +129,9 @@ pub(crate) fn cmd_ls() -> io::Result<()> {
             for line in service_table(&row.services, "  ", color) {
                 println!("{line}");
             }
+        }
+        for warning in &row.warnings {
+            println!("  {warning}");
         }
         println!();
     }

@@ -302,7 +302,7 @@ impl App {
             &ports,
             branch.as_deref(),
         ) {
-            Ok(_) => {
+            Ok(cfg) => {
                 let has_proxy = self.proxy.is_some();
                 if had_proxy != has_proxy {
                     // Reconcile the proxy tab with the proxy's new presence.
@@ -318,6 +318,17 @@ impl App {
                 // Keep the IPC-exposed live log handle in step with the proxy.
                 *self.ipc_state.proxy_logs.lock().expect("mutex poisoned") =
                     self.proxy.as_ref().map(|p| p.logs_handle());
+                // Re-apply wildcard DNS when the dnsmasq section changed.
+                // Hot-reload previously reconciled only proxy/theme, so a
+                // domains edit in fog.json never took effect until restart.
+                if crate::dnsmasq::config_changed(&self.dnsmasq, &cfg.dnsmasq) {
+                    if let Some(dnsmasq) = &cfg.dnsmasq {
+                        for msg in crate::dnsmasq::ensure(dnsmasq, self.detached) {
+                            self.note_error(msg);
+                        }
+                    }
+                    self.dnsmasq = cfg.dnsmasq.clone();
+                }
             }
             Err(e) => self.note_error(e.to_string()),
         }

@@ -274,7 +274,7 @@ fn default_dnsmasq_port() -> u16 {
 /// a root LaunchDaemon (via `sudo brew services start`) so it can bind the
 /// privileged port; the per-zone `/etc/resolver/<domain>` file then only
 /// needs a plain `nameserver` line.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DnsmasqConfig {
     /// Domains to wildcard-map to `address`.

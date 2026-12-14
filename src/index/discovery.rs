@@ -523,6 +523,7 @@ pub(super) fn discover_fog_instances() -> Vec<FogInstance> {
                     branch: status.branch,
                     ports: status.ports,
                     native_routes: status.native_routes,
+                    warnings: status.warnings,
                 });
             }
         }

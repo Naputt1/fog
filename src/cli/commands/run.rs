@@ -686,6 +686,23 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
             .collect()
     };
 
+    // Publish the warnings where they stay visible after startup: the IPC
+    // status served to `fog ls` and the index UI. Detached runs previously
+    // left these only in daemon.log, so a failed DNS step (the classic
+    // "port works, DNS doesn't") was invisible unless you knew to dig.
+    {
+        let published: Vec<String> = if detached {
+            startup_messages
+                .iter()
+                .filter(|m| !crate::log::is_info(m))
+                .cloned()
+                .collect()
+        } else {
+            startup_warnings.clone()
+        };
+        *ipc_state.warnings.lock().expect("mutex poisoned") = published;
+    }
+
     // Interactive runs can detach: build the recipe to relaunch this exact
     // invocation as a headless takeover daemon when `d` is pressed.
     let detach = if detached {
@@ -739,6 +756,8 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
         share: share.clone(),
         verbose: cli.verbose,
         detach,
+        detached,
+        dnsmasq: config.dnsmasq.clone(),
         startup_messages: startup_warnings,
     });
     if detached {

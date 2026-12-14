@@ -519,6 +519,9 @@ struct ApiInstance {
     /// Every port the instance declared, including adopted shared ports and
     /// cross-instance references.
     ports: Vec<ApiPort>,
+    /// Persistent warnings for the instance; omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 /// Classifies an instance's allocated ports for the script page: shared
@@ -574,6 +577,7 @@ pub(super) fn api_status() -> Response<RespBody> {
                 branch: i.branch,
                 services: i.services,
                 ports,
+                warnings: i.warnings,
             }
         })
         .collect();
@@ -678,6 +682,7 @@ mod tests {
             branch: Some("feat-x".to_string()),
             ports: crate::ipc::PortMap::new(),
             native_routes: routes,
+            warnings: Vec::new(),
         }
     }
 

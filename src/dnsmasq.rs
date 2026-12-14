@@ -32,6 +32,13 @@ static SUDO_DENIED: AtomicBool = AtomicBool::new(false);
 pub fn ensure(cfg: &DnsmasqConfig, non_interactive: bool) -> Vec<String> {
     let mut messages = Vec::new();
 
+    if let Some(w) = port_warning(cfg) {
+        messages.push(w);
+    }
+    if let Some(w) = address_warning(cfg) {
+        messages.push(w);
+    }
+
     if !command_exists("dnsmasq") {
         messages.push(format!(
             "⚠ dnsmasq is not installed; skipping wildcard DNS setup for {} \
@@ -41,12 +48,66 @@ pub fn ensure(cfg: &DnsmasqConfig, non_interactive: bool) -> Vec<String> {
         return messages;
     }
 
-    match apply(cfg, non_interactive, &mut messages) {
-        Ok(()) => {}
-        Err(e) => messages.push(format!("⚠ dnsmasq setup skipped: {e}")),
-    }
+    // Serialize the read-modify-write + restart across concurrent fog
+    // processes: dnsmasq config is host-global, and two startups racing
+    // (e.g. index launching several projects at once) previously interleaved
+    // file writes and restarts, leaving the daemon serving stale routes.
+    let lock_path = std::env::temp_dir().join("fog-dnsmasq.lock");
+    crate::lock::with_file_lock_timeout(&lock_path, Duration::from_secs(15), || {
+        match apply(cfg, non_interactive, &mut messages) {
+            Ok(()) => {}
+            Err(e) => messages.push(format!("⚠ dnsmasq setup skipped: {e}")),
+        }
+    });
 
     messages
+}
+
+/// Loud guardrail for a macOS configuration fog cannot make work: per-zone
+/// `/etc/resolver` files carry no port, so the system resolver always queries
+/// :53. A dnsmasq on any other port answers direct queries while browsers and
+/// `dscacheutil` silently talk to whatever else owns :53 — the classic
+/// "port works, DNS doesn't" trap. Pure (no I/O) so it is unit-testable.
+fn port_warning(cfg: &DnsmasqConfig) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if cfg.port != 53 {
+            return Some(format!(
+                "⚠ dnsmasq port {} != 53 on macOS: /etc/resolver cannot specify a port, \
+                 so *.{} will NOT resolve through the system resolver (browsers included) \
+                 even though dnsmasq answers direct queries. Set dnsmasq.port to 53 in \
+                 fog.json (fog runs it as a root daemon for exactly this).",
+                cfg.port,
+                cfg.domains.join(", ")
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = cfg;
+    None
+}
+
+/// fog verifies dnsmasq with IPv4 A-record probes; a non-IPv4 mapping cannot
+/// be verified that way. Say so once instead of silently treating it as
+/// healthy (the old behavior) or failing verification on every start.
+fn address_warning(cfg: &DnsmasqConfig) -> Option<String> {
+    if cfg.address.parse::<Ipv4Addr>().is_err() {
+        return Some(format!(
+            "⚠ dnsmasq address {:?} is not an IPv4 address; fog cannot verify *.{} \
+             resolves to it. Use an IPv4 address (e.g. 127.0.0.1) for a verified setup.",
+            cfg.address,
+            cfg.domains.join(", ")
+        ));
+    }
+    None
+}
+
+/// Whether the dnsmasq section changed between two configs. Used by the
+/// worktree-switch and config hot-reload paths, which previously never
+/// re-applied DNS setup at all, so a domain edited there silently never
+/// took effect until a full restart.
+pub fn config_changed(a: &Option<DnsmasqConfig>, b: &Option<DnsmasqConfig>) -> bool {
+    a != b
 }
 
 /// Platform-specific application of the wildcard routes.
@@ -115,12 +176,15 @@ fn apply_macos(
         non_interactive,
         true,
         messages,
-    )
+    )?;
+    Ok(())
 }
 
 /// Shared macOS implementation, parameterized for testability: `prefix` is the
 /// Homebrew root, `resolver_dir` is where per-zone resolver files are written,
 /// and `restart` controls whether dnsmasq is restarted after changes.
+/// Returns whether the on-disk state differed from the desired state
+/// (`changed`, including a resolver write that could not be completed).
 #[cfg(target_os = "macos")]
 fn apply_macos_at(
     cfg: &DnsmasqConfig,
@@ -129,7 +193,7 @@ fn apply_macos_at(
     non_interactive: bool,
     restart: bool,
     messages: &mut Vec<String>,
-) -> FogResult<()> {
+) -> FogResult<bool> {
     let dnsmasq_d = prefix.join("etc/dnsmasq.d");
     let dnsmasq_conf = prefix.join("etc/dnsmasq.conf");
     fs::create_dir_all(&dnsmasq_d)
@@ -175,12 +239,20 @@ fn apply_macos_at(
                         domain
                     ));
                 }
-                Err(e) => messages.push(format!(
-                    "⚠ could not write {} ({}). DNS for *.{domain} won't resolve until this is \
-                     done; run `fog <script>` interactively once.",
-                    resolver.display(),
-                    e,
-                )),
+                Err(e) => {
+                    // The desired state is not on disk, so this start still
+                    // needs a repair pass (restart + cache flush + verify
+                    // through the system resolver) rather than being treated
+                    // as "nothing changed". Previously this arm left
+                    // `changed` false and silently skipped the repair.
+                    changed = true;
+                    messages.push(format!(
+                        "⚠ could not write {} ({}). DNS for *.{domain} won't resolve until this is \
+                         done; run `fog <script>` interactively once.",
+                        resolver.display(),
+                        e,
+                    ))
+                }
             }
         }
     }
@@ -214,7 +286,7 @@ fn apply_macos_at(
         );
     }
 
-    Ok(())
+    Ok(changed)
 }
 
 /// Linux dnsmasq: config drops into `/etc/dnsmasq.d`, restart via systemctl.
@@ -330,8 +402,17 @@ fn read_optional(path: &Path) -> FogResult<String> {
 
 #[cfg(target_os = "macos")]
 fn write_file(path: &Path, content: &str) -> FogResult<()> {
-    fs::write(path, content)
-        .map_err(|e| FogError::new(format!("could not write {}: {}", path.display(), e)))
+    // Write to a sibling temp file and rename, so a concurrent reader (or a
+    // dnsmasq restart racing this write) never observes a half-written
+    // drop-in. Best-effort: concurrent `ensure()` calls are serialized by
+    // the lock in `ensure()`, and a failed rename reports like any write.
+    let tmp = path.with_extension("conf.tmp");
+    fs::write(&tmp, content)
+        .map_err(|e| FogError::new(format!("could not write {}: {}", path.display(), e)))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        FogError::new(format!("could not write {}: {}", path.display(), e))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -467,11 +548,13 @@ fn sudo_read_contains(path: &Path, needle: &str, non_interactive: bool) -> FogRe
 /// proves a socket is listening; it says nothing about whether the daemon
 /// reloaded its routes, so every repair decision is based on this query.
 ///
-/// Non-IPv4 mappings cannot be checked this way, so they are treated as
-/// unverified rather than failing every run.
+/// Non-IPv4 mappings cannot be checked this way and report `false`
+/// (unverified, never silently healthy). Callers that must not restart-loop
+/// on an unverifiable address check `address` themselves first — see
+/// `ensure_running`, which warns once via `address_warning` instead.
 fn probe_domain(address: &str, port: u16, domain: &str) -> bool {
     let Ok(expected) = address.parse::<Ipv4Addr>() else {
-        return true;
+        return false;
     };
     let Ok(mut addrs) = format!("{address}:{port}").to_socket_addrs() else {
         return false;
@@ -645,8 +728,14 @@ fn ensure_running(
     non_interactive: bool,
     messages: &mut Vec<String>,
 ) {
+    // A non-IPv4 address cannot be verified with A-record probes. Treat it
+    // as "resolving" for the restart decision (a once-per-start warning from
+    // `address_warning` covers the unverified state) so every start does not
+    // restart-loop a daemon that may be perfectly fine.
+    let verifiable = address.parse::<Ipv4Addr>().is_ok();
     let tcp_up = is_running(address, port);
-    let resolving = !tcp_up || domains.iter().all(|d| probe_domain(address, port, d));
+    let resolving =
+        !tcp_up || !verifiable || domains.iter().all(|d| probe_domain(address, port, d));
     let Some(action) = next_service_action(changed, tcp_up, resolving) else {
         flush_stale_system_cache(address, port, domains, non_interactive, messages);
         return;
@@ -654,23 +743,42 @@ fn ensure_running(
 
     service_dnsmasq(action, non_interactive, messages);
 
-    let resolving = wait_for_dns(address, port, domains, Duration::from_secs(3));
+    // Generous waits: a root LaunchDaemon restart plus launchd settling can
+    // exceed the old 3s/2s budgets, which declared a slow-but-healthy daemon
+    // dead and warned on every start.
+    let resolving = if verifiable {
+        wait_for_dns(address, port, domains, Duration::from_secs(8))
+    } else {
+        is_running(address, port)
+    };
 
     // `brew services` can report success while the loaded root LaunchDaemon is
     // untouched (Homebrew does not see a daemon it did not load). Kick the
     // actual launchd job and probe again before declaring failure.
     #[cfg(target_os = "macos")]
-    let resolving = if !resolving && kickstart_dnsmasq(non_interactive, messages) {
-        wait_for_dns(address, port, domains, Duration::from_secs(2))
+    let resolving = if verifiable && !resolving && kickstart_dnsmasq(non_interactive, messages) {
+        wait_for_dns(address, port, domains, Duration::from_secs(5))
     } else {
         resolving
     };
 
     if resolving {
-        messages.push(format!(
-            "  + dnsmasq is up on {address}:{port} and resolving all configured domains"
-        ));
+        if verifiable {
+            messages.push(format!(
+                "  + dnsmasq is up on {address}:{port} and resolving all configured domains"
+            ));
+        } else {
+            messages.push(format!(
+                "  + dnsmasq is up on {address}:{port} (address is not IPv4; resolution unverified)"
+            ));
+        }
         flush_dns_cache(non_interactive);
+        // Direct UDP probes only prove dnsmasq answers — the exact split-brain
+        // where the port works but nothing resolves (stale/missing
+        // /etc/resolver, mDNSResponder negative cache). Verify through the
+        // system resolver after every repair, not just on the no-action path.
+        // No-op on non-macOS and when port != 53 (port_warning covers that).
+        flush_stale_system_cache(address, port, domains, non_interactive, messages);
     } else if is_running(address, port) {
         messages.push(format!(
             "⚠ dnsmasq is listening on {address}:{port} but did not answer for {}. \
@@ -1223,6 +1331,123 @@ mod tests {
             "second run must not rewrite the route"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_port_warning_only_for_nonstandard_port_on_macos() {
+        // /etc/resolver cannot carry a port, so :5353 on macOS is the
+        // "dnsmasq answers, nothing resolves" trap and must warn loudly.
+        let mut c = cfg(&["red-fox"]);
+        c.port = 5353;
+        let w = port_warning(&c).expect("non-:53 must warn on macOS");
+        assert!(w.contains("5353") && w.contains("red-fox"), "{w}");
+        assert!(port_warning(&cfg(&["red-fox"])).is_none(), ":53 is fine");
+    }
+
+    #[test]
+    fn test_address_warning_only_for_non_ipv4() {
+        let mut c = cfg(&["red-fox"]);
+        c.address = "::1".to_string();
+        let w = address_warning(&c).expect("IPv6 mapping is unverifiable");
+        assert!(w.contains("::1"), "{w}");
+        assert!(address_warning(&cfg(&["red-fox"])).is_none());
+    }
+
+    #[test]
+    fn test_probe_domain_non_ipv4_is_unverified_not_healthy() {
+        // Previously returned true, masking a broken setup as healthy.
+        assert!(!probe_domain("::1", 53, "red-fox"));
+        assert!(!probe_domain("not-an-ip", 53, "red-fox"));
+    }
+
+    #[test]
+    fn test_config_changed_compares_dnsmasq_sections() {
+        assert!(!config_changed(&None, &None));
+        assert!(!config_changed(&Some(cfg(&["a"])), &Some(cfg(&["a"]))));
+        assert!(config_changed(&Some(cfg(&["a"])), &Some(cfg(&["b"]))));
+        assert!(config_changed(&None, &Some(cfg(&["a"]))));
+        assert!(config_changed(&Some(cfg(&["a"])), &None));
+        let mut moved = cfg(&["a"]);
+        moved.port = 5353;
+        assert!(config_changed(&Some(cfg(&["a"])), &Some(moved)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_apply_macos_reports_whether_anything_changed() {
+        let base = std::env::temp_dir().join(format!(
+            "fog-dnsmasq-changed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let d = base.join("etc/dnsmasq.d");
+        let conf = base.join("etc/dnsmasq.conf");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(&conf, format!("conf-dir={}\n", d.display())).unwrap();
+        let resolver_dir = base.join("resolver");
+        fs::create_dir_all(&resolver_dir).unwrap();
+
+        let mut messages = Vec::new();
+        let changed = apply_macos_at(
+            &cfg(&["red-fox"]),
+            &base,
+            &resolver_dir,
+            true,
+            false,
+            &mut messages,
+        )
+        .unwrap();
+        assert!(changed, "first run writes everything");
+
+        let mut messages2 = Vec::new();
+        let changed2 = apply_macos_at(
+            &cfg(&["red-fox"]),
+            &base,
+            &resolver_dir,
+            true,
+            false,
+            &mut messages2,
+        )
+        .unwrap();
+        assert!(!changed2, "steady state must report no change");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_write_file_leaves_no_temp_behind() {
+        let base = std::env::temp_dir().join(format!(
+            "fog-dnsmasq-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("fog-x.conf");
+        write_file(&file, "address=/.x/127.0.0.1\n").unwrap();
+        write_file(&file, "address=/.x/127.0.0.2\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "address=/.x/127.0.0.2\n"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

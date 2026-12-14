@@ -124,6 +124,8 @@ export interface InstanceStatus {
   services: InstanceServiceStatus[];
   /** Every port this instance declared (empty for older instances). */
   ports?: InstancePort[];
+  /** Persistent warnings for the instance (e.g. failed DNS setup). */
+  warnings?: string[];
 }
 
 /** IPC status snapshot returned by GET /api/status. */

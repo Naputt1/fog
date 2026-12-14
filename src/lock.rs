@@ -139,8 +139,15 @@ fn unlock(file: &File) -> io::Result<()> {
 /// still runs `f` (after a short wait), because losing the update beats
 /// blocking a launch on a locking problem.
 pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    with_file_lock_timeout(path, Duration::from_secs(2), f)
+}
+
+/// Like [`with_file_lock`], but waits up to `timeout` for the lock before
+/// running `f` unlocked. For operations whose body takes seconds (e.g. a
+/// dnsmasq restart), where the default ~2s wait would routinely expire and
+/// the lock would never actually serialize anything.
+pub fn with_file_lock_timeout<T>(path: &Path, timeout: Duration, f: impl FnOnce() -> T) -> T {
     const WAIT_STEP_MS: u64 = 5;
-    const WAIT_STEPS: u32 = 400;
     let started = std::time::Instant::now();
     let Ok(file) = ({
         // The sidecar may live in a state dir that does not exist yet; opening
@@ -158,7 +165,7 @@ pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
         return f();
     };
     let mut held = false;
-    for _ in 0..WAIT_STEPS {
+    while started.elapsed() < timeout {
         match try_lock_exclusive(&file) {
             Ok(true) => {
                 held = true;
@@ -172,8 +179,8 @@ pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     if held {
         let _ = unlock(&file);
     } else {
-        // The wait is capped at ~2s; running the update unlocked is the
-        // documented trade-off, but a wedged launch usually starts here.
+        // The wait timed out; running the update unlocked is the documented
+        // trade-off, but a wedged launch usually starts here.
         tracing::debug!(
             lock = %path.display(),
             waited_ms = started.elapsed().as_millis() as u64,

@@ -209,6 +209,14 @@ pub struct App {
     /// How to relaunch fog as a detached takeover daemon. `None` outside an
     /// interactive run (headless, or tests), where `d` is unavailable.
     detach: Option<DetachSpawn>,
+    /// Whether this run is detached/headless. Detached runs cannot prompt for
+    /// sudo, so privileged setup (dnsmasq) re-applied on worktree switch and
+    /// config reload must use the same non-interactive mode as startup.
+    detached: bool,
+    /// The dnsmasq section this run started with, updated whenever a switch
+    /// or hot-reload re-applies it. Compared against the incoming config to
+    /// detect domain changes outside a full restart.
+    dnsmasq: Option<crate::config::DnsmasqConfig>,
     /// Non-fatal runtime warnings and errors, shown as bottom-right alerts.
     alerts: Vec<Alert>,
     /// Screen regions of each visible alert at the last draw, so a mouse click
@@ -251,6 +259,10 @@ pub struct AppCreateOpts {
     pub verbose: bool,
     /// Detach spawn recipe; `None` outside an interactive run.
     pub detach: Option<DetachSpawn>,
+    /// Whether this run is detached/headless (see [`App::detached`]).
+    pub detached: bool,
+    /// The config's dnsmasq section at startup, if any.
+    pub dnsmasq: Option<crate::config::DnsmasqConfig>,
     /// Non-fatal startup warnings, surfaced as bottom-right alerts and
     /// reprinted to stderr on exit.
     pub startup_messages: Vec<String>,
@@ -278,6 +290,8 @@ impl App {
             share,
             verbose,
             detach,
+            detached,
+            dnsmasq,
             startup_messages,
         } = opts;
         let alerts: Vec<Alert> = startup_messages
@@ -337,6 +351,8 @@ impl App {
             detaching: false,
             detach_pid: None,
             detach,
+            detached,
+            dnsmasq,
             alerts,
             alert_areas: Vec::new(),
             force_redraw: true,
@@ -443,6 +459,14 @@ impl App {
         if crate::log::is_info(&msg) {
             return;
         }
+        // Publish alongside the alert so the warning stays visible via
+        // `fog ls` / the index UI after the alert itself expires or the
+        // startup output has scrolled away (the detached-launch blind spot).
+        self.ipc_state
+            .warnings
+            .lock()
+            .expect("mutex poisoned")
+            .push(msg.clone());
         self.alerts.push(Alert {
             message: msg,
             created: Instant::now(),
@@ -524,6 +548,8 @@ mod tests {
             detaching: false,
             detach_pid: None,
             detach: None,
+            detached: false,
+            dnsmasq: None,
             alerts: vec![],
             alert_areas: Vec::new(),
             force_redraw: true,

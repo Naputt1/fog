@@ -199,6 +199,15 @@ function InstanceCard({
         </div>
       </CardHeader>
       <CardContent padding="narrow">
+        {inst.warnings && inst.warnings.length > 0 ? (
+          <div className="mb-3 space-y-1">
+            {inst.warnings.map((warning) => (
+              <p key={warning} className="text-warning font-mono text-xs">
+                {warning}
+              </p>
+            ))}
+          </div>
+        ) : null}
         {inst.services.length === 0 ? (
           <p className="text-muted-foreground font-mono text-xs">
             No services in this instance.
