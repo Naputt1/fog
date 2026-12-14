@@ -468,14 +468,7 @@ impl App {
         // re-applied Traefik routes but never dnsmasq, so a branch whose
         // fog.json declares different domains silently never took DNS
         // effect until a full restart (services came up, names didn't).
-        if crate::dnsmasq::config_changed(&self.dnsmasq, &config.dnsmasq) {
-            if let Some(dnsmasq) = &config.dnsmasq {
-                for msg in crate::dnsmasq::ensure(dnsmasq, self.detached) {
-                    self.note_error(msg);
-                }
-            }
-            self.dnsmasq = config.dnsmasq.clone();
-        }
+        self.reapply_dnsmasq(&config.dnsmasq);
 
         let (tabs, proxy_tab_index) = Self::build_tabs(
             &built.items,

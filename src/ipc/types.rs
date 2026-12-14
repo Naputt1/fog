@@ -384,3 +384,18 @@ pub struct ServiceActionRequest {
     /// The action to perform.
     pub action: ServiceAction,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StatusResponse;
+
+    /// A status payload serialized by an older fog (no `warnings` field)
+    /// must still deserialize, with empty warnings.
+    #[test]
+    fn status_response_without_warnings_deserializes() {
+        let json = r#"{"pid":42,"script":"dev","services":[],"proxy":null}"#;
+        let parsed: StatusResponse = serde_json::from_str(json).unwrap();
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.pid, 42);
+    }
+}

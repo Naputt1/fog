@@ -290,6 +290,46 @@ impl App {
     ///
     /// # Errors
     /// Returns an error if terminal rendering or event polling fails.
+    /// Re-applies wildcard DNS when the dnsmasq section changed (worktree
+    /// switch or config hot-reload). Advances the tracked config only on a
+    /// fully successful apply, so a failed attempt (e.g. sudo unavailable)
+    /// is retried on the next switch/reload instead of being forgotten
+    /// until the section changes again. Removing the section warns and
+    /// leaves the host-level resolver/drop-in files in place, matching
+    /// startup-without-a-section behavior.
+    ///
+    /// Runs synchronously like the rest of switch/reload. To avoid a sudo
+    /// password prompt rendering inside the TUI's alternate screen, steps
+    /// run non-interactively unless a sudo ticket is already available;
+    /// failures surface as alerts/warnings rather than blocking on a prompt.
+    pub(crate) fn reapply_dnsmasq(&mut self, new: &Option<crate::config::DnsmasqConfig>) {
+        if !crate::dnsmasq::config_changed(&self.dnsmasq, new) {
+            return;
+        }
+        match new {
+            Some(dnsmasq) => {
+                let non_interactive =
+                    self.detached || !crate::dnsmasq::sudo_available_noninteractive();
+                let outcome = crate::dnsmasq::ensure(dnsmasq, non_interactive);
+                for msg in outcome.messages {
+                    self.note_error(msg);
+                }
+                if outcome.ok {
+                    self.dnsmasq = new.clone();
+                }
+            }
+            None => {
+                self.note_error(
+                    "⚠ dnsmasq section removed from fog.json; existing /etc/resolver entries \
+                     and dnsmasq drop-ins were left in place"
+                        .to_string(),
+                );
+                self.dnsmasq = None;
+            }
+        }
+        self.force_redraw = true;
+    }
+
     pub(crate) fn reload_config(&mut self) {
         let ports = self.ipc_state.ports.lock().expect("mutex poisoned").clone();
         let branch = runtime::resolve_branch(&self.project_dir());
@@ -321,14 +361,7 @@ impl App {
                 // Re-apply wildcard DNS when the dnsmasq section changed.
                 // Hot-reload previously reconciled only proxy/theme, so a
                 // domains edit in fog.json never took effect until restart.
-                if crate::dnsmasq::config_changed(&self.dnsmasq, &cfg.dnsmasq) {
-                    if let Some(dnsmasq) = &cfg.dnsmasq {
-                        for msg in crate::dnsmasq::ensure(dnsmasq, self.detached) {
-                            self.note_error(msg);
-                        }
-                    }
-                    self.dnsmasq = cfg.dnsmasq.clone();
-                }
+                self.reapply_dnsmasq(&cfg.dnsmasq);
             }
             Err(e) => self.note_error(e.to_string()),
         }

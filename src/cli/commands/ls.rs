@@ -131,7 +131,11 @@ pub(crate) fn cmd_ls() -> io::Result<()> {
             }
         }
         for warning in &row.warnings {
-            println!("  {warning}");
+            if warning.starts_with('⚠') {
+                println!("  {warning}");
+            } else {
+                println!("  ⚠ {warning}");
+            }
         }
         println!();
     }

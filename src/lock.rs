@@ -139,14 +139,22 @@ fn unlock(file: &File) -> io::Result<()> {
 /// still runs `f` (after a short wait), because losing the update beats
 /// blocking a launch on a locking problem.
 pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
-    with_file_lock_timeout(path, Duration::from_secs(2), f)
+    with_file_lock_timeout(path, Duration::from_secs(2), f).0
 }
 
 /// Like [`with_file_lock`], but waits up to `timeout` for the lock before
 /// running `f` unlocked. For operations whose body takes seconds (e.g. a
 /// dnsmasq restart), where the default ~2s wait would routinely expire and
 /// the lock would never actually serialize anything.
-pub fn with_file_lock_timeout<T>(path: &Path, timeout: Duration, f: impl FnOnce() -> T) -> T {
+///
+/// Returns `(value, held)`: `held` is false when the wait timed out (or the
+/// lock file could not be opened) and `f` ran unlocked, so callers that
+/// cannot tolerate the race can surface it instead of silently proceeding.
+pub fn with_file_lock_timeout<T>(
+    path: &Path,
+    timeout: Duration,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
     const WAIT_STEP_MS: u64 = 5;
     let started = std::time::Instant::now();
     let Ok(file) = ({
@@ -162,7 +170,7 @@ pub fn with_file_lock_timeout<T>(path: &Path, timeout: Duration, f: impl FnOnce(
             .truncate(false)
             .open(path)
     }) else {
-        return f();
+        return (f(), false);
     };
     let mut held = false;
     while started.elapsed() < timeout {
@@ -187,7 +195,7 @@ pub fn with_file_lock_timeout<T>(path: &Path, timeout: Duration, f: impl FnOnce(
             "shared state lock unavailable, updated without it"
         );
     }
-    out
+    (out, held)
 }
 
 /// FNV-1a 64-bit hash of the `(project, script, branch)` identity, hex-encoded.

@@ -180,9 +180,12 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
     // Apply the configured dnsmasq wildcard-DNS routes before the TUI enters
     // raw mode, so sudo can prompt on a normal terminal. Best-effort: failures
     // only warn and never block the run.
+    let mut dns_applied = config.dnsmasq.is_none();
     if let Some(dnsmasq) = config.dnsmasq.as_ref() {
         note_phase(&mut progress, "dnsmasq");
-        startup_messages.extend(crate::dnsmasq::ensure(dnsmasq, detached));
+        let outcome = crate::dnsmasq::ensure(dnsmasq, detached);
+        dns_applied = outcome.ok;
+        startup_messages.extend(outcome.messages);
     }
 
     // Bring up the central reverse-proxy router (Traefik), mirroring the
@@ -691,7 +694,7 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
     // left these only in daemon.log, so a failed DNS step (the classic
     // "port works, DNS doesn't") was invisible unless you knew to dig.
     {
-        let published: Vec<String> = if detached {
+        let mut published: Vec<String> = if detached {
             startup_messages
                 .iter()
                 .filter(|m| !crate::log::is_info(m))
@@ -700,6 +703,9 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
         } else {
             startup_warnings.clone()
         };
+        // Dedup (order-preserving) so repeated warnings stay unique strings.
+        let mut seen = std::collections::HashSet::new();
+        published.retain(|m| seen.insert(m.clone()));
         *ipc_state.warnings.lock().expect("mutex poisoned") = published;
     }
 
@@ -757,7 +763,13 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
         verbose: cli.verbose,
         detach,
         detached,
-        dnsmasq: config.dnsmasq.clone(),
+        // Track only a successfully applied dnsmasq section, so a failed
+        // startup apply is retried on the next switch/reload.
+        dnsmasq: if dns_applied {
+            config.dnsmasq.clone()
+        } else {
+            None
+        },
         startup_messages: startup_warnings,
     });
     if detached {

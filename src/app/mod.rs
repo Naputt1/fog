@@ -211,11 +211,13 @@ pub struct App {
     detach: Option<DetachSpawn>,
     /// Whether this run is detached/headless. Detached runs cannot prompt for
     /// sudo, so privileged setup (dnsmasq) re-applied on worktree switch and
-    /// config reload must use the same non-interactive mode as startup.
+    /// config reload must use non-interactive mode. (Switch and reload
+    /// currently only happen in the interactive TUI, where this is false;
+    /// the flag keeps the re-apply path correct if that changes.)
     detached: bool,
-    /// The dnsmasq section this run started with, updated whenever a switch
-    /// or hot-reload re-applies it. Compared against the incoming config to
-    /// detect domain changes outside a full restart.
+    /// The dnsmasq section last successfully applied by this run. Compared
+    /// against the incoming config on switch/hot-reload to detect domain
+    /// changes outside a full restart; only advanced on a successful apply.
     dnsmasq: Option<crate::config::DnsmasqConfig>,
     /// Non-fatal runtime warnings and errors, shown as bottom-right alerts.
     alerts: Vec<Alert>,
@@ -462,11 +464,14 @@ impl App {
         // Publish alongside the alert so the warning stays visible via
         // `fog ls` / the index UI after the alert itself expires or the
         // startup output has scrolled away (the detached-launch blind spot).
-        self.ipc_state
-            .warnings
-            .lock()
-            .expect("mutex poisoned")
-            .push(msg.clone());
+        // Deduped (repeated reload/switch errors) and capped: warnings live
+        // for the instance's lifetime, like the TUI error list.
+        {
+            let mut warnings = self.ipc_state.warnings.lock().expect("mutex poisoned");
+            if warnings.len() < 50 && !warnings.contains(&msg) {
+                warnings.push(msg.clone());
+            }
+        }
         self.alerts.push(Alert {
             message: msg,
             created: Instant::now(),
@@ -599,6 +604,23 @@ mod tests {
         app.note_error("⚠ docker hung".to_string());
         assert_eq!(app.alerts.len(), 1);
         assert_eq!(app.errors.len(), 2);
+    }
+
+    #[test]
+    fn test_push_alert_publishes_deduped_warnings_to_ipc_state() {
+        let tabs = ClickTab::new(vec!["svc".into()], 10, 30);
+        let mut app = make_app(vec![], None, tabs, Mode::Normal, Rect::default());
+
+        app.push_alert("⚠ dnsmasq is not installed".to_string());
+        app.push_alert("⚠ dnsmasq is not installed".to_string());
+        app.push_alert("  + informational".to_string());
+
+        let warnings = app.ipc_state.warnings.lock().unwrap();
+        assert_eq!(
+            *warnings,
+            vec!["⚠ dnsmasq is not installed".to_string()],
+            "warnings publish once (deduped); info lines never publish"
+        );
     }
 
     #[test]
