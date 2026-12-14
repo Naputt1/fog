@@ -40,6 +40,15 @@ fn collect_history(ipc_state: &ipc::IpcState, name: &str, cols: u16) -> Vec<u8> 
 }
 
 impl App {
+    /// Runs the main event loop until exit is requested.
+    ///
+    /// Draws the UI on every tick and processes keyboard and mouse events.
+    ///
+    /// # Arguments
+    /// * `terminal` - The ratatui terminal to render to.
+    ///
+    /// # Errors
+    /// Returns an error if terminal rendering or event polling fails.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let health_rx = crate::terminal::health_signal().subscribe();
         let (event_tx, event_rx) = std::sync::mpsc::channel::<AppEvent>();
@@ -281,15 +290,46 @@ impl App {
         }
     }
 
-    /// Runs the main event loop until exit is requested.
+    /// Re-applies wildcard DNS when the dnsmasq section changed (worktree
+    /// switch or config hot-reload). Advances the tracked config only on a
+    /// fully successful apply, so a failed attempt (e.g. sudo unavailable)
+    /// is retried on the next switch/reload instead of being forgotten
+    /// until the section changes again. Removing the section warns and
+    /// leaves the host-level resolver/drop-in files in place, matching
+    /// startup-without-a-section behavior.
     ///
-    /// Draws the UI on every tick and processes keyboard and mouse events.
-    ///
-    /// # Arguments
-    /// * `terminal` - The ratatui terminal to render to.
-    ///
-    /// # Errors
-    /// Returns an error if terminal rendering or event polling fails.
+    /// Runs synchronously like the rest of switch/reload. To avoid a sudo
+    /// password prompt rendering inside the TUI's alternate screen, steps
+    /// run non-interactively unless a sudo ticket is already available;
+    /// failures surface as alerts/warnings rather than blocking on a prompt.
+    pub(crate) fn reapply_dnsmasq(&mut self, new: &Option<crate::config::DnsmasqConfig>) {
+        if !crate::dnsmasq::config_changed(&self.dnsmasq, new) {
+            return;
+        }
+        match new {
+            Some(dnsmasq) => {
+                let non_interactive =
+                    self.detached || !crate::dnsmasq::sudo_available_noninteractive();
+                let outcome = crate::dnsmasq::ensure(dnsmasq, non_interactive);
+                for msg in outcome.messages {
+                    self.note_error(msg);
+                }
+                if outcome.ok {
+                    self.dnsmasq = new.clone();
+                }
+            }
+            None => {
+                self.note_error(
+                    "⚠ dnsmasq section removed from fog.json; existing /etc/resolver entries \
+                     and dnsmasq drop-ins were left in place"
+                        .to_string(),
+                );
+                self.dnsmasq = None;
+            }
+        }
+        self.force_redraw = true;
+    }
+
     pub(crate) fn reload_config(&mut self) {
         let ports = self.ipc_state.ports.lock().expect("mutex poisoned").clone();
         let branch = runtime::resolve_branch(&self.project_dir());
@@ -302,7 +342,7 @@ impl App {
             &ports,
             branch.as_deref(),
         ) {
-            Ok(_) => {
+            Ok(cfg) => {
                 let has_proxy = self.proxy.is_some();
                 if had_proxy != has_proxy {
                     // Reconcile the proxy tab with the proxy's new presence.
@@ -318,6 +358,10 @@ impl App {
                 // Keep the IPC-exposed live log handle in step with the proxy.
                 *self.ipc_state.proxy_logs.lock().expect("mutex poisoned") =
                     self.proxy.as_ref().map(|p| p.logs_handle());
+                // Re-apply wildcard DNS when the dnsmasq section changed.
+                // Hot-reload previously reconciled only proxy/theme, so a
+                // domains edit in fog.json never took effect until restart.
+                self.reapply_dnsmasq(&cfg.dnsmasq);
             }
             Err(e) => self.note_error(e.to_string()),
         }

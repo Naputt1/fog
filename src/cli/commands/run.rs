@@ -180,9 +180,12 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
     // Apply the configured dnsmasq wildcard-DNS routes before the TUI enters
     // raw mode, so sudo can prompt on a normal terminal. Best-effort: failures
     // only warn and never block the run.
+    let mut dns_applied = config.dnsmasq.is_none();
     if let Some(dnsmasq) = config.dnsmasq.as_ref() {
         note_phase(&mut progress, "dnsmasq");
-        startup_messages.extend(crate::dnsmasq::ensure(dnsmasq, detached));
+        let outcome = crate::dnsmasq::ensure(dnsmasq, detached);
+        dns_applied = outcome.ok;
+        startup_messages.extend(outcome.messages);
     }
 
     // Bring up the central reverse-proxy router (Traefik), mirroring the
@@ -686,6 +689,28 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
             .collect()
     };
 
+    // Publish the warnings where they stay visible after startup: the IPC
+    // status served to `fog ls` and the index UI. Detached runs previously
+    // left these only in daemon.log, so a failed DNS step (the classic
+    // "port works, DNS doesn't") was invisible unless you knew to dig.
+    {
+        let mut published: Vec<String> = if detached {
+            startup_messages
+                .iter()
+                .filter(|m| !crate::log::is_info(m))
+                .cloned()
+                .collect()
+        } else {
+            startup_warnings.clone()
+        };
+        // Dedup (order-preserving) so repeated warnings stay unique strings,
+        // and cap at 50 like push_alert's runtime publication.
+        let mut seen = std::collections::HashSet::new();
+        published.retain(|m| seen.insert(m.clone()));
+        published.truncate(50);
+        *ipc_state.warnings.lock().expect("mutex poisoned") = published;
+    }
+
     // Interactive runs can detach: build the recipe to relaunch this exact
     // invocation as a headless takeover daemon when `d` is pressed.
     let detach = if detached {
@@ -739,6 +764,14 @@ pub(crate) fn run_script_inner(name: &str, cli: &Cli, takeover_pid: Option<u32>)
         share: share.clone(),
         verbose: cli.verbose,
         detach,
+        detached,
+        // Track only a successfully applied dnsmasq section, so a failed
+        // startup apply is retried on the next switch/reload.
+        dnsmasq: if dns_applied {
+            config.dnsmasq.clone()
+        } else {
+            None
+        },
         startup_messages: startup_warnings,
     });
     if detached {

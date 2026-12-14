@@ -252,6 +252,7 @@ pub(crate) fn test_status(
         autostarted_by: None,
         autostarted_by_label: None,
         started: true,
+        warnings: Vec::new(),
     }
 }
 

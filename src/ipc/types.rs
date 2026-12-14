@@ -177,6 +177,11 @@ pub struct IpcState {
     /// Latched to `true` the first time every service has started, so a
     /// detached starter (`fog <script> -d`) knows when the environment is up.
     pub startup_complete: Arc<AtomicBool>,
+    /// Persistent, human-readable warnings for this instance (e.g. a failed
+    /// privileged DNS step during a detached launch). Published here so
+    /// `fog ls` and the index UI can surface them long after startup output
+    /// scrolled away; info (`  + `) lines are never published.
+    pub warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl IpcState {
@@ -217,6 +222,7 @@ impl IpcState {
             control_done: Arc::new(AtomicBool::new(false)),
             terminal_snapshots: Arc::new(Mutex::new(std::collections::HashMap::new())),
             startup_complete: Arc::new(AtomicBool::new(false)),
+            warnings: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -274,6 +280,9 @@ pub struct StatusResponse {
     /// dependencies or in its startup grace). `false` for older instances.
     #[serde(default)]
     pub started: bool,
+    /// Persistent warnings for this instance (empty for older instances).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 fn default_log_tail() -> usize {
@@ -374,4 +383,19 @@ pub struct ServiceActionRequest {
     pub name: String,
     /// The action to perform.
     pub action: ServiceAction,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StatusResponse;
+
+    /// A status payload serialized by an older fog (no `warnings` field)
+    /// must still deserialize, with empty warnings.
+    #[test]
+    fn status_response_without_warnings_deserializes() {
+        let json = r#"{"pid":42,"script":"dev","services":[],"proxy":null}"#;
+        let parsed: StatusResponse = serde_json::from_str(json).unwrap();
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.pid, 42);
+    }
 }

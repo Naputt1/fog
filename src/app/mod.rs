@@ -209,6 +209,16 @@ pub struct App {
     /// How to relaunch fog as a detached takeover daemon. `None` outside an
     /// interactive run (headless, or tests), where `d` is unavailable.
     detach: Option<DetachSpawn>,
+    /// Whether this run is detached/headless. Detached runs cannot prompt for
+    /// sudo, so privileged setup (dnsmasq) re-applied on worktree switch and
+    /// config reload must use non-interactive mode. (Switch and reload
+    /// currently only happen in the interactive TUI, where this is false;
+    /// the flag keeps the re-apply path correct if that changes.)
+    detached: bool,
+    /// The dnsmasq section last successfully applied by this run. Compared
+    /// against the incoming config on switch/hot-reload to detect domain
+    /// changes outside a full restart; only advanced on a successful apply.
+    dnsmasq: Option<crate::config::DnsmasqConfig>,
     /// Non-fatal runtime warnings and errors, shown as bottom-right alerts.
     alerts: Vec<Alert>,
     /// Screen regions of each visible alert at the last draw, so a mouse click
@@ -251,6 +261,10 @@ pub struct AppCreateOpts {
     pub verbose: bool,
     /// Detach spawn recipe; `None` outside an interactive run.
     pub detach: Option<DetachSpawn>,
+    /// Whether this run is detached/headless (see [`App::detached`]).
+    pub detached: bool,
+    /// The config's dnsmasq section at startup, if any.
+    pub dnsmasq: Option<crate::config::DnsmasqConfig>,
     /// Non-fatal startup warnings, surfaced as bottom-right alerts and
     /// reprinted to stderr on exit.
     pub startup_messages: Vec<String>,
@@ -278,6 +292,8 @@ impl App {
             share,
             verbose,
             detach,
+            detached,
+            dnsmasq,
             startup_messages,
         } = opts;
         let alerts: Vec<Alert> = startup_messages
@@ -337,6 +353,8 @@ impl App {
             detaching: false,
             detach_pid: None,
             detach,
+            detached,
+            dnsmasq,
             alerts,
             alert_areas: Vec::new(),
             force_redraw: true,
@@ -443,6 +461,17 @@ impl App {
         if crate::log::is_info(&msg) {
             return;
         }
+        // Publish alongside the alert so the warning stays visible via
+        // `fog ls` / the index UI after the alert itself expires or the
+        // startup output has scrolled away (the detached-launch blind spot).
+        // Deduped (repeated reload/switch errors) and capped: warnings live
+        // for the instance's lifetime, like the TUI error list.
+        {
+            let mut warnings = self.ipc_state.warnings.lock().expect("mutex poisoned");
+            if warnings.len() < 50 && !warnings.contains(&msg) {
+                warnings.push(msg.clone());
+            }
+        }
         self.alerts.push(Alert {
             message: msg,
             created: Instant::now(),
@@ -524,6 +553,8 @@ mod tests {
             detaching: false,
             detach_pid: None,
             detach: None,
+            detached: false,
+            dnsmasq: None,
             alerts: vec![],
             alert_areas: Vec::new(),
             force_redraw: true,
@@ -573,6 +604,23 @@ mod tests {
         app.note_error("⚠ docker hung".to_string());
         assert_eq!(app.alerts.len(), 1);
         assert_eq!(app.errors.len(), 2);
+    }
+
+    #[test]
+    fn test_push_alert_publishes_deduped_warnings_to_ipc_state() {
+        let tabs = ClickTab::new(vec!["svc".into()], 10, 30);
+        let mut app = make_app(vec![], None, tabs, Mode::Normal, Rect::default());
+
+        app.push_alert("⚠ dnsmasq is not installed".to_string());
+        app.push_alert("⚠ dnsmasq is not installed".to_string());
+        app.push_alert("  + informational".to_string());
+
+        let warnings = app.ipc_state.warnings.lock().unwrap();
+        assert_eq!(
+            *warnings,
+            vec!["⚠ dnsmasq is not installed".to_string()],
+            "warnings publish once (deduped); info lines never publish"
+        );
     }
 
     #[test]

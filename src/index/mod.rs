@@ -703,6 +703,8 @@ struct FogInstance {
     ports: crate::ipc::PortMap,
     /// Native routes (templates) for this instance.
     native_routes: Vec<crate::ipc::NativeRouteInfo>,
+    /// Persistent warnings published by the instance (e.g. failed DNS setup).
+    warnings: Vec<String>,
 }
 
 /// Extracts a query parameter value by name from a URI query string.

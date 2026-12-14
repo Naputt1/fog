@@ -464,6 +464,12 @@ impl App {
             self.note_error(msg);
         }
 
+        // Wildcard DNS for the new worktree's config. A switch previously
+        // re-applied Traefik routes but never dnsmasq, so a branch whose
+        // fog.json declares different domains silently never took DNS
+        // effect until a full restart (services came up, names didn't).
+        self.reapply_dnsmasq(&config.dnsmasq);
+
         let (tabs, proxy_tab_index) = Self::build_tabs(
             &built.items,
             &built.pending_services,

@@ -118,6 +118,7 @@ pub(crate) fn handle_connection(mut stream: Stream, state: Arc<IpcState>) {
                 autostarted_by: state.autostarted_by,
                 autostarted_by_label: state.autostarted_by_label.clone(),
                 started: state.startup_complete.load(Ordering::SeqCst),
+                warnings: state.warnings.lock().expect("mutex poisoned").clone(),
             })
             .unwrap_or_default();
             let mut writer = stream;
