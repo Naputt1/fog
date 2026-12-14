@@ -902,13 +902,17 @@ fn wait_for_dns(address: &str, port: u16, domains: &[String], timeout: Duration)
 /// host that failed before the fix can keep returning NXDOMAIN in Chrome even
 /// though dnsmasq now answers.
 #[cfg(target_os = "macos")]
-fn flush_dns_cache(non_interactive: bool) {
+fn flush_dns_cache(_non_interactive: bool) {
     // Bound the flush: a wedged resolver must not hang a detached startup,
     // which cannot even be interrupted from a TUI.
     let mut flush = Command::new("dscacheutil");
     flush.arg("-flushcache");
     let _ = run_with_timeout(flush, Duration::from_secs(2));
-    let _ = run_sudo(&["killall", "-HUP", "mDNSResponder"], non_interactive);
+    // Best-effort: the result is discarded, so never prompt for a password
+    // over it — `sudo -n` only, silently skipped without a cached ticket.
+    // (Prompting here made every start that detected a stale cache ask for
+    // a password for an action whose failure changes nothing.)
+    let _ = run_sudo(&["killall", "-HUP", "mDNSResponder"], true);
 }
 
 /// Even with a healthy dnsmasq and a correct `/etc/resolver` file, macOS can
